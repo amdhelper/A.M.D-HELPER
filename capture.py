@@ -18,6 +18,12 @@ A.M.D-HELPER 截图模块（Ubuntu 22.04 ~ 26.04 / X11 + Wayland 通用）
   同上，Wayland 会话里它们拿不到真实画面。宁可直接报错（托盘会用语音说
   「截图失败，请重试」），也不要给用户一个黑屏让他乱框。
 
+截图权限（Ubuntu 26.04 / xdg-desktop-portal >= 1.21.2 起）：
+  非交互式截图要求 permission store 里有 screenshot 权限；没有时 portal 会
+  弹系统授权对话框，而 GNOME 50 只允许「有焦点的应用」弹框 —— 托盘没有窗口，
+  弹框必然失败，portal 返回 code=2，用户只听到一句「截图失败」。
+  所以每次截图前先用 ensure_screenshot_permission() 把本 app id 的权限补上。
+
 退出码：0 成功，2 用户取消，1 失败
 输出：成功时 stdout 打印 "OK <path> <w>x<h>"
 """
@@ -25,6 +31,7 @@ A.M.D-HELPER 截图模块（Ubuntu 22.04 ~ 26.04 / X11 + Wayland 通用）
 import argparse
 import glob
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -35,6 +42,10 @@ import uuid
 from PIL import Image
 
 APP_NAME = "A.M.D-HELPER"
+
+PERMISSION_STORE_BUS = "org.freedesktop.impl.portal.PermissionStore"
+PERMISSION_STORE_PATH = "/org/freedesktop/impl/portal/PermissionStore"
+PERMISSION_STORE_IFACE = "org.freedesktop.impl.portal.PermissionStore"
 
 
 class _Cancelled(Exception):
@@ -50,6 +61,79 @@ def _is_wayland():
         os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
         or bool(os.environ.get("WAYLAND_DISPLAY"))
     )
+
+
+def _systemd_unescape(text):
+    """还原 systemd 对 unit 名的转义（如 a.m\\x2dhelper -> a.m-dhelper）。"""
+    return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), text)
+
+
+def _own_app_id():
+    """推断本进程在桌面环境里的 app id（例如 a.m.d-helper）。
+
+    xdg-desktop-portal 对非沙盒应用就是按 systemd scope 名
+    app-<app id>-<pid>.scope 认领 app id 的；认不出来就是空串。
+    托盘由桌面自启动时是 app-gnome-a.m\\x2dhelper-<pid>.scope，
+    由快捷键脚本拉起时可能是 app-gnome-run.sh-<pid>.scope。
+    """
+    try:
+        with open("/proc/self/cgroup", "r", encoding="utf-8") as fh:
+            cgroup = fh.read()
+    except OSError:
+        return ""
+
+    for line in cgroup.splitlines():
+        for part in line.split(":")[-1].split("/"):
+            if not (part.startswith("app-") and part.endswith(".scope")):
+                continue
+            name = _systemd_unescape(part[len("app-"):-len(".scope")])
+            if name.startswith("gnome-"):
+                name = name[len("gnome-"):]
+            name = re.sub(r"-\d+$", "", name)  # 去掉尾部 -<pid>
+            if name:
+                return name
+    return ""
+
+
+def ensure_screenshot_permission():
+    """给本应用预置「允许截图」权限，避免 portal 弹权限对话框。
+
+    Ubuntu 26.04（xdg-desktop-portal >= 1.21.2）起，非交互式截图必须先有
+    permission store 里的 screenshot 权限。没有时 portal 会弹系统授权对话框，
+    而 GNOME 50 只允许「当前有焦点的应用」弹这个框 —— 托盘程序没有窗口，
+    永远弹不出来，portal 直接返回 code=2（F4 就只剩一句「截图失败」）。
+    对话框失败还会把权限写成 no，于是每次重试都必然失败。
+
+    这里按上游推荐做法（flatpak permission-set screenshot screenshot <app> yes）
+    在真正截图前把权限补上，等价于用户在对话框里点「允许」。
+    """
+    app_id = _own_app_id()
+    if not app_id:
+        _log("未能识别本应用 app id，跳过截图权限预置")
+        return
+    try:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gio, GLib
+
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call_sync(
+            PERMISSION_STORE_BUS,
+            PERMISSION_STORE_PATH,
+            PERMISSION_STORE_IFACE,
+            "SetPermission",
+            GLib.Variant(
+                "(sbssas)", ("screenshot", True, "screenshot", app_id, ["yes"])
+            ),
+            None,
+            Gio.DBusCallFlags.NONE,
+            5000,
+            None,
+        )
+        _log(f"截图权限已确认: {app_id}")
+    except Exception as exc:  # noqa: BLE001
+        _log(f"预置截图权限失败（继续尝试截图）: {exc}")
 
 
 # --------------------------------------------------------------------------
@@ -68,6 +152,8 @@ def capture_portal_fullscreen():
 
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gio, GLib
+
+    ensure_screenshot_permission()
 
     token = "amdhelper_full_" + uuid.uuid4().hex
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -128,7 +214,12 @@ def capture_portal_fullscreen():
     if result.get("error"):
         raise RuntimeError(f"portal 回调异常: {result['error']}")
     if result.get("code") != 0:
-        raise RuntimeError(f"portal 截图返回 code={result.get('code')}")
+        code = result.get("code")
+        if code == 2:
+            raise RuntimeError(
+                "portal 拒绝截图 (code=2，通常是截图权限未授予或授权对话框无法弹出)"
+            )
+        raise RuntimeError(f"portal 截图返回 code={code}")
 
     uri = (result.get("results") or {}).get("uri")
     if not uri:
@@ -198,9 +289,9 @@ def capture_screen():
     if not wayland:
         backends.append(("x11-mss", capture_x11_mss))
         backends.append(("gnome-screenshot", capture_gnome_screenshot))
-    else:
-        # Wayland 上 portal 挂掉时，gnome-screenshot 仍可能通过 portal 成功
-        backends.append(("gnome-screenshot", capture_gnome_screenshot))
+    # Wayland 下不再兜底 gnome-screenshot：它内部走的还是同一个 portal、同一个
+    # app id，权限/授权对话框失败时只会再失败一次，却让用户多等 25 秒才听到
+    # 「截图失败」。宁可立刻报错，让语音提示来得干脆。
 
     for name, func in backends:
         try:
