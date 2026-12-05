@@ -42,6 +42,8 @@ import uuid
 from PIL import Image
 
 APP_NAME = "A.M.D-HELPER"
+# 与 .desktop / 自启动 scope 一致的 app id，用于向 portal 声明身份和预置截图权限
+APP_ID = "a.m.d-helper"
 
 PERMISSION_STORE_BUS = "org.freedesktop.impl.portal.PermissionStore"
 PERMISSION_STORE_PATH = "/org/freedesktop/impl/portal/PermissionStore"
@@ -95,8 +97,8 @@ def _own_app_id():
     return ""
 
 
-def ensure_screenshot_permission():
-    """给本应用预置「允许截图」权限，避免 portal 弹权限对话框。
+def ensure_screenshot_permission(bus=None):
+    """声明本应用的 app id 并预置「允许截图」权限，返回最终 app id。
 
     Ubuntu 26.04（xdg-desktop-portal >= 1.21.2）起，非交互式截图必须先有
     permission store 里的 screenshot 权限。没有时 portal 会弹系统授权对话框，
@@ -104,36 +106,65 @@ def ensure_screenshot_permission():
     永远弹不出来，portal 直接返回 code=2（F4 就只剩一句「截图失败」）。
     对话框失败还会把权限写成 no，于是每次重试都必然失败。
 
-    这里按上游推荐做法（flatpak permission-set screenshot screenshot <app> yes）
-    在真正截图前把权限补上，等价于用户在对话框里点「允许」。
+    这里做两件事（上游 flatpak permission-set screenshot screenshot <app> yes 同款）：
+      1) 用 host portal Registry 声明 app id（Chrome 也是这么做的），
+         这样不管托盘是自启动还是被快捷键脚本拉起，portal 看到的都是同一个 app id；
+      2) 把该 app id 的截图权限写成 yes —— 等价于用户在授权对话框里点「允许」。
     """
-    app_id = _own_app_id()
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gio, GLib
+
+    if bus is None:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+
+    def call(dest, path, iface, method, sig, args, timeout=5000):
+        bus.call_sync(
+            dest,
+            path,
+            iface,
+            method,
+            GLib.Variant(sig, args),
+            None,
+            Gio.DBusCallFlags.NONE,
+            timeout,
+            None,
+        )
+
+    app_id = ""
+    try:
+        call(
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.host.portal.Registry",
+            "Register",
+            "(sa{sv})",
+            (APP_ID, {}),
+        )
+        app_id = APP_ID
+        _log(f"已向 portal 声明 app id: {app_id}")
+    except Exception as exc:  # noqa: BLE001
+        _log(f"声明 app id 失败，改按 cgroup 推断: {exc}")
+        app_id = _own_app_id()
+
     if not app_id:
         _log("未能识别本应用 app id，跳过截图权限预置")
-        return
+        return ""
+
     try:
-        import gi
-
-        gi.require_version("Gtk", "3.0")
-        from gi.repository import Gio, GLib
-
-        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        bus.call_sync(
+        call(
             PERMISSION_STORE_BUS,
             PERMISSION_STORE_PATH,
             PERMISSION_STORE_IFACE,
             "SetPermission",
-            GLib.Variant(
-                "(sbssas)", ("screenshot", True, "screenshot", app_id, ["yes"])
-            ),
-            None,
-            Gio.DBusCallFlags.NONE,
-            5000,
-            None,
+            "(sbssas)",
+            ("screenshot", True, "screenshot", app_id, ["yes"]),
         )
         _log(f"截图权限已确认: {app_id}")
     except Exception as exc:  # noqa: BLE001
         _log(f"预置截图权限失败（继续尝试截图）: {exc}")
+    return app_id
 
 
 # --------------------------------------------------------------------------
@@ -153,10 +184,9 @@ def capture_portal_fullscreen():
     gi.require_version("Gtk", "3.0")
     from gi.repository import Gio, GLib
 
-    ensure_screenshot_permission()
-
     token = "amdhelper_full_" + uuid.uuid4().hex
     bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    ensure_screenshot_permission(bus)
     sender = bus.get_unique_name()[1:].replace(".", "_")
     path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
 
